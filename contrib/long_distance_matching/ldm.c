@@ -20,7 +20,7 @@
 #define WINDOW_SIZE (1 << 23)
 #define MAX_WINDOW_SIZE 31
 #define HASH_SIZE 4
-#define LDM_HASH_LENGTH 100
+#define LDM_HASH_LENGTH 4
 
 // Should be multiple of four
 #define MINMATCH 4
@@ -106,7 +106,8 @@ typedef struct LDM_CCtx {
   const BYTE *lastPosHashed;          /* Last position hashed */
   hash_t lastHash;                    /* Hash corresponding to lastPosHashed */
   const BYTE *nextIp;
-  hash_t nextHash;                    /* Hash corresponding to nextIp */
+  const BYTE *nextPosHashed;
+  hash_t nextHash;                    /* Hash corresponding to nextPosHashed */
 
   // Members for rolling hash.
   U32 lastSum;
@@ -192,9 +193,9 @@ static void LDM_getRollingHashParts(U32 sum, LDM_sumStruct *sumStruct) {
 */
 
 static void LDM_setNextHash(LDM_CCtx *cctx) {
-  U32 check;
 
 #ifdef RUN_CHECKS
+  U32 check;
   if ((cctx->nextIp - cctx->ibase != 1) &&
       (cctx->nextIp - cctx->DEBUG_setNextHash != 1)) {
     printf("CHECK debug fail: %zu %zu\n", cctx->nextIp - cctx->ibase,
@@ -204,22 +205,21 @@ static void LDM_setNextHash(LDM_CCtx *cctx) {
   cctx->DEBUG_setNextHash = cctx->nextIp;
 #endif
 
-  cctx->nextSum = LDM_getRollingHash((const char *)cctx->nextIp, LDM_HASH_LENGTH);
-  /*
-  check = LDM_updateRollingHash(
+//  cctx->nextSum = LDM_getRollingHash((const char *)cctx->nextIp, LDM_HASH_LENGTH);
+  cctx->nextSum = LDM_updateRollingHash(
       cctx->lastSum, LDM_HASH_LENGTH,
       (schar)((cctx->lastPosHashed)[0]),
       (schar)((cctx->lastPosHashed)[LDM_HASH_LENGTH]));
-      */
 
 #ifdef RUN_CHECKS
+  check = LDM_getRollingHash((const char *)cctx->nextIp, LDM_HASH_LENGTH);
+
   if (check != cctx->nextSum) {
     printf("CHECK: setNextHash failed %u %u\n", check, cctx->nextSum);
 //    printf("INFO: %u %u %u\n", LDM_read32(cctx->nextIp),
-  } else {
-//    printf("CHECK: setNextHash passed\n");
   }
 #endif
+  cctx->nextPosHashed = cctx->nextIp;
   cctx->nextHash = LDM_sumToHash(cctx->nextSum);
 
 #ifdef RUN_CHECKS
@@ -254,9 +254,23 @@ static void LDM_putHashOfCurrentPositionFromHash(
   cctx->lastSum = sum;
 }
 
+static void LDM_updateLastHashFromNextHash(LDM_CCtx *cctx) {
+#ifdef RUN_CHECKS
+  if (cctx->ip != cctx->nextPosHashed) {
+    printf("CHECK failed: updateLastHashFromNextHash %zu\n", cctx->ip - cctx->ibase);
+  }
+#endif
+  LDM_putHashOfCurrentPositionFromHash(cctx, cctx->nextHash, cctx->nextSum);
+}
+
 static void LDM_putHashOfCurrentPosition(LDM_CCtx *cctx) {
   U32 sum = LDM_getRollingHash((const char *)cctx->ip, LDM_HASH_LENGTH);
   hash_t hash = LDM_sumToHash(sum);
+#ifdef RUN_CHECKS
+  if (cctx->nextPosHashed != cctx->ip && (cctx->ip != cctx->ibase)) {
+    printf("CHECK failed: putHashOfCurrentPosition %zu\n", cctx->ip - cctx->ibase);
+  }
+#endif
 //  hash_t hash = LDM_hashPosition(cctx->ip);
   LDM_putHashOfCurrentPositionFromHash(cctx, hash, sum);
 //  printf("Offset %zu\n", cctx->ip - cctx->ibase);
@@ -376,6 +390,7 @@ static void LDM_initializeCCtx(LDM_CCtx *cctx,
 
   cctx->step = 1;
   cctx->nextIp = cctx->ip + cctx->step;
+  cctx->nextPosHashed = 0;
 
   cctx->DEBUG_setNextHash = 0;
 }
@@ -503,7 +518,8 @@ static void LDM_outputBlock(LDM_CCtx *cctx, const BYTE *match) {
   while (cctx->ip < cctx->anchor + MINMATCH + matchLength + literalLength) {
 //    printf("Loop\n");
     if (cctx->ip > cctx->lastPosHashed) {
-      LDM_putHashOfCurrentPosition(cctx);
+      LDM_updateLastHashFromNextHash(cctx);
+//      LDM_putHashOfCurrentPosition(cctx);
 #ifdef LDM_ROLLING_HASH
       LDM_setNextHash(cctx);
 #endif
@@ -526,7 +542,6 @@ static void LDM_outputBlock(LDM_CCtx *cctx, const BYTE *match) {
 size_t LDM_compress(const void *src, size_t srcSize,
                     void *dst, size_t maxDstSize) {
   LDM_CCtx cctx;
-  U32 tmp_hash;
   LDM_initializeCCtx(&cctx, src, srcSize, dst, maxDstSize);
 
   /* Hash the first position and put it into the hash table. */
@@ -579,7 +594,8 @@ size_t LDM_compress(const void *src, size_t srcSize,
 
     // Set start of next block to current input pointer.
     cctx.anchor = cctx.ip;
-    LDM_putHashOfCurrentPosition(&cctx);
+    LDM_updateLastHashFromNextHash(&cctx);
+//    LDM_putHashOfCurrentPosition(&cctx);
 #ifndef LDM_ROLLING_HASH
     cctx.ip++;
 #endif
