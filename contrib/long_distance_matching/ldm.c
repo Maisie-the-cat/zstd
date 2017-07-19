@@ -24,8 +24,6 @@
 #define OUTPUT_CONFIGURATION
 #define CHECKSUM_CHAR_OFFSET 10
 
-//#define LDM_LAG 0
-
 //#define HASH_CHECK
 //#define RUN_CHECKS
 //#define TMP_RECOMPUTE_LENGTHS
@@ -410,7 +408,8 @@ void LDM_initializeCCtx(LDM_CCtx *cctx,
   cctx->anchor = cctx->ibase;
 
   memset(&(cctx->stats), 0, sizeof(cctx->stats));
-  cctx->hashTable = HASH_createTable(LDM_HASHTABLESIZE_U64, cctx->ibase);
+  cctx->hashTable = HASH_createTable(LDM_HASHTABLESIZE_U64, cctx->ibase,
+                                     LDM_MIN_MATCH_LENGTH, LDM_WINDOW_SIZE);
 
   cctx->stats.minOffset = UINT_MAX;
   cctx->stats.windowSizeLog = LDM_WINDOW_SIZE_LOG;
@@ -439,7 +438,7 @@ void LDM_destroyCCtx(LDM_CCtx *cctx) {
  * matchLength contains the forward length of the match.
  */
 static int LDM_findBestMatch(LDM_CCtx *cctx, const BYTE **match,
-                             U32 *matchLength) {
+                             U32 *matchLength, U32 *backwardMatchLength) {
 
   LDM_hashEntry *entry = NULL;
   cctx->nextIp = cctx->ip + cctx->step;
@@ -461,9 +460,8 @@ static int LDM_findBestMatch(LDM_CCtx *cctx, const BYTE **match,
 #else
     entry = HASH_getValidEntry(cctx->hashTable, h, sum,
                                cctx->ip, cctx->iend,
-                               LDM_MIN_MATCH_LENGTH,
-                               LDM_WINDOW_SIZE,
-                               matchLength);
+                               matchLength, backwardMatchLength,
+                               cctx->anchor);
 #endif
 
     if (entry != NULL) {
@@ -540,6 +538,7 @@ size_t LDM_compress(const void *src, size_t srcSize,
   LDM_CCtx cctx;
   const BYTE *match = NULL;
   U32 forwardMatchLength = 0;
+  U32 backwardsMatchLength = 0;
 
   LDM_initializeCCtx(&cctx, src, srcSize, dst, maxDstSize);
   LDM_outputConfiguration();
@@ -558,11 +557,14 @@ size_t LDM_compress(const void *src, size_t srcSize,
    * is less than the minimum match length), then stop searching for matches
    * and encode the final literals.
    */
-  while (LDM_findBestMatch(&cctx, &match, &forwardMatchLength) == 0) {
-    U32 backwardsMatchLen = 0;
+  while (LDM_findBestMatch(&cctx, &match, &forwardMatchLength,
+         &backwardsMatchLength) == 0) {
 #ifdef COMPUTE_STATS
     cctx.stats.numMatches++;
 #endif
+
+#if TMP_RECOMPUTE_LENGTHS
+    backwardsMatchLength = 0;
     /**
      * Catch up: look back to extend the match backwards from the found match.
      */
@@ -570,8 +572,12 @@ size_t LDM_compress(const void *src, size_t srcSize,
            cctx.ip[-1] == match[-1]) {
       cctx.ip--;
       match--;
-      backwardsMatchLen++;
+      backwardsMatchLength++;
     }
+#else
+     cctx.ip -= backwardsMatchLength;
+     match -= backwardsMatchLength;
+#endif
 
     /**
      * Write current block (literals, literal length, match offset, match
@@ -580,13 +586,14 @@ size_t LDM_compress(const void *src, size_t srcSize,
     {
       const U32 literalLength = cctx.ip - cctx.anchor;
       const U32 offset = cctx.ip - match;
-#ifdef TMP_RECOMPUTE_LENGTHS
+#if TMP_RECOMPUTE_LENGTHS
       const U32 matchLength = LDM_countMatchLength(
-          cctx.ip + LDM_MIN_MATCH_LENGTH + backwardsMatchLen,
-          match + LDM_MIN_MATCH_LENGTH + backwardsMatchLen,
-          cctx.ihashLimit) + backwardsMatchLen;
+          cctx.ip + LDM_MIN_MATCH_LENGTH + backwardsMatchLength,
+          match + LDM_MIN_MATCH_LENGTH + backwardsMatchLength,
+          cctx.ihashLimit) + backwardsMatchLength;
 #else
-      const U32 matchLength = forwardMatchLength + backwardsMatchLen -
+      const U32 matchLength = forwardMatchLength +
+                              backwardsMatchLength -
                               LDM_MIN_MATCH_LENGTH;
 #endif
 
